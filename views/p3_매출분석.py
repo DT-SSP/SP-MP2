@@ -1290,7 +1290,7 @@ def render_page(app, year_state, month_state):
             app.markdown(
                 _layout64("1) 계획대비 매출실적",
                           _계획대비_매출실적_to_html(rows, col_headers),
-                          memo, unit='[단위: 톤, 백만원, 원/톤]'),
+                          memo, unit='[단위: 톤, 백만원, 천원/톤]'),
                 unsafe_allow_html=True,
             )
         app.If(lambda: True, _render_계획대비_매출실적)
