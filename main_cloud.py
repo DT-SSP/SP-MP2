@@ -384,6 +384,73 @@ function downloadAllTables() {
     }
 }
 
+// 메모로 인식할 요소. 메모가 특정 클래스로 그려진다면 여기에 추가하면 됨 (예: '.memo-box')
+const MEMO_SELECTORS = ['p', 'li', 'blockquote', 'pre', '.memo', '[data-memo]'];
+
+// 다운로드 버튼이 들어 있는 사이드바 영역 찾기:
+// 버튼에서 위로 올라가며, 표를 하나도 포함하지 않는 가장 큰 조상 = 사이드바
+function findSidebarRoot() {
+    let el = document.querySelector('.dl-btn-container');
+    if (!el) return null;
+    while (el.parentElement && el.parentElement !== document.body
+           && !el.parentElement.querySelector('table')) {
+        el = el.parentElement;
+    }
+    return el;
+}
+
+// 본문의 메모를 화면 순서대로 수집. 표/제목 사이에 연속된 문단은 하나의 메모로 묶음
+function collectMemos() {
+    const memoSel = MEMO_SELECTORS.join(',');
+    const allSel = ['table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', memoSel].join(',');
+    const sidebar = findSidebarRoot();
+    const taken = new Set();
+    let memos = [];
+    let buf = [];
+    let heading = '';
+    let tableIdx = 0;
+
+    const flush = () => {
+        if (buf.length) memos.push({ heading: heading, afterTable: tableIdx, lines: buf });
+        buf = [];
+    };
+    const isExcluded = (el) => {
+        if (sidebar && sidebar.contains(el)) return true;
+        if (el.closest('script, style, nav, aside')) return true;
+        let p = el.parentElement;
+        while (p) {
+            if (p.tagName === 'TABLE' || taken.has(p)) return true;  // 표 안 텍스트, 이미 수집한 메모의 하위 요소
+            p = p.parentElement;
+        }
+        return false;
+    };
+    const textLines = (el) => (el.innerText || el.textContent || '')
+        .split(/\n+/).map(s => s.trim()).filter(s => s.length > 0);
+
+    document.querySelectorAll(allSel).forEach(el => {
+        // 표 번호는 '데이터' 시트와 똑같이 셈 (행이 있는 표만)
+        if (el.tagName === 'TABLE') {
+            if (el.rows.length > 0) { flush(); tableIdx++; }
+            return;
+        }
+        if (isExcluded(el)) return;
+
+        if (/^H[1-6]$/.test(el.tagName)) {
+            flush();
+            heading = textLines(el).join(' ');
+            return;
+        }
+
+        let lines = textLines(el);
+        if (lines.length === 0) return;
+        taken.add(el);
+        if (el.tagName === 'LI') lines[0] = '• ' + lines[0];
+        buf.push(...lines);
+    });
+    flush();
+    return memos;
+}
+
 function executeExcelDownload() {
     let tables = Array.from(document.querySelectorAll('table'));
     if (tables.length === 0) { alert("현재 페이지에 다운로드할 표가 없습니다."); return; }
@@ -418,7 +485,27 @@ function executeExcelDownload() {
     
     let ws = XLSX.utils.aoa_to_sheet(ws_data);
     XLSX.utils.book_append_sheet(wb, ws, "데이터");
-    
+
+    // ── 메모 시트 ──
+    let memos = collectMemos();
+    let memo_data = [];
+    if (memos.length === 0) {
+        memo_data.push(["현재 페이지에서 찾은 메모가 없습니다."]);
+    }
+    memos.forEach((m, i) => {
+        if (i > 0) {
+            memo_data.push([]);
+            memo_data.push([]);
+        }
+        let pos = m.afterTable > 0 ? `표 ${m.afterTable} 다음` : `표 1 이전`;
+        let title = m.heading ? ` · ${m.heading}` : '';
+        memo_data.push([`=== 메모 ${i + 1} (${pos}${title}) ===`]);
+        m.lines.forEach(line => memo_data.push([line]));
+    });
+    let ws_memo = XLSX.utils.aoa_to_sheet(memo_data);
+    ws_memo['!cols'] = [{ wch: 120 }];
+    XLSX.utils.book_append_sheet(wb, ws_memo, "메모");
+
     let pageName = "다운로드";
     if (window.location.hash) {
         pageName = decodeURIComponent(window.location.hash.substring(1));
