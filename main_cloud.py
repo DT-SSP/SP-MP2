@@ -354,7 +354,7 @@ def _sidebar_controls():
         is_admin = email in _ADMIN_USERS
 
         if is_admin:
-            # 1. 현재 페이지 다운로드 JS 스크립트 추가 (xlsx 단일 시트 다운로드 적용)
+            # 1. 현재 페이지 다운로드 JS 스크립트 추가 (표 + 매칭된 메모를 한 시트에 좌우로 배치)
             current_search_period = f"{year_state.value}년{month_state.value:02d}월"
             download_js = r"""<style>
 .dl-btn-container { width: 100%; margin-top: 8px; }
@@ -386,6 +386,12 @@ function downloadAllTables() {
 
 // 메모로 인식할 요소. 메모가 특정 클래스로 그려진다면 여기에 추가하면 됨 (예: '.memo-box')
 const MEMO_SELECTORS = ['p', 'li', 'blockquote', 'pre', '.memo', '[data-memo]'];
+// 가장 넓은 표의 마지막 열과 메모 열 사이에 둘 빈 열 수
+const MEMO_GAP_COLS = 1;
+// 메모 열 너비(글자 수 기준)
+const MEMO_COL_WIDTH = 110;
+// 메모 대신 표 제목 줄에 붙일 단위 표기 (예: "[단위: 톤, 백만원]")
+const UNIT_RE = /^\[?\s*단위\s*[:：]/;
 
 // 다운로드 버튼이 들어 있는 사이드바 영역 찾기:
 // 버튼에서 위로 올라가며, 표를 하나도 포함하지 않는 가장 큰 조상 = 사이드바
@@ -399,21 +405,73 @@ function findSidebarRoot() {
     return el;
 }
 
-// 본문의 메모를 화면 순서대로 수집. 표/제목 사이에 연속된 문단은 하나의 메모로 묶음
-function collectMemos() {
+const textLines = (el) => (el.innerText || el.textContent || '')
+    .split(/\n+/).map(s => s.trim()).filter(s => s.length > 0);
+
+// 엑셀 열 너비 계산용: 한글 등 전각 문자는 2칸으로 셈
+function textWidth(s) {
+    let w = 0;
+    for (const ch of String(s)) w += ch.charCodeAt(0) > 0x2E80 ? 2 : 1;
+    return w;
+}
+
+// 루트부터 el까지의 조상 목록
+function ancestorsOf(el) {
+    const list = [];
+    for (let p = el; p; p = p.parentElement) list.push(p);
+    return list.reverse();
+}
+
+// 두 요소가 함께 들어 있는 가장 가까운 공통 조상의 깊이 (클수록 화면 구조상 가까움)
+function sharedDepth(a, b) {
+    let i = 0;
+    while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    return i;
+}
+
+// 표 → 2차원 배열. colspan/rowspan을 펼쳐서 열 위치를 맞추고, 병합 정보도 함께 반환
+function tableToGrid(table) {
+    const rows = Array.from(table.rows);
+    const grid = [];
+    const merges = [];
+    const colW = [];
+    rows.forEach((row, r) => {
+        grid[r] = grid[r] || [];
+        let c = 0;
+        Array.from(row.cells).forEach(cell => {
+            while (grid[r][c] !== undefined) c++;
+            const clone = cell.cloneNode(true);
+            clone.querySelectorAll('br').forEach(br => br.replaceWith(' '));
+            const text = clone.textContent.trim();
+            const cs = Math.max(1, cell.colSpan || 1);
+            const rs = Math.max(1, Math.min(cell.rowSpan || 1, rows.length - r));
+            for (let i = 0; i < rs; i++) {
+                grid[r + i] = grid[r + i] || [];
+                for (let j = 0; j < cs; j++) grid[r + i][c + j] = (i === 0 && j === 0) ? text : '';
+            }
+            if (cs > 1 || rs > 1) merges.push({ s: { r: r, c: c }, e: { r: r + rs - 1, c: c + cs - 1 } });
+            if (cs === 1) colW[c] = Math.max(colW[c] || 0, textWidth(text));
+            c += cs;
+        });
+    });
+    let width = 0;
+    grid.forEach(g => { width = Math.max(width, g.length); });
+    grid.forEach(g => { for (let i = 0; i < width; i++) if (g[i] === undefined) g[i] = ''; });
+    return { grid: grid, merges: merges, width: width, colW: colW };
+}
+
+// 본문의 표와 메모를 화면(DOM) 순서대로 수집
+function collectPage() {
     const memoSel = MEMO_SELECTORS.join(',');
     const allSel = ['table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', memoSel].join(',');
     const sidebar = findSidebarRoot();
     const taken = new Set();
-    let memos = [];
-    let buf = [];
+    const tables = [];
+    const memos = [];
     let heading = '';
-    let tableIdx = 0;
+    let section = 0;   // 제목(h1~h6)이 나올 때마다 1씩 증가
+    let seq = 0;       // 화면 순서
 
-    const flush = () => {
-        if (buf.length) memos.push({ heading: heading, afterTable: tableIdx, lines: buf });
-        buf = [];
-    };
     const isExcluded = (el) => {
         if (sidebar && sidebar.contains(el)) return true;
         if (el.closest('script, style, nav, aside')) return true;
@@ -424,87 +482,119 @@ function collectMemos() {
         }
         return false;
     };
-    const textLines = (el) => (el.innerText || el.textContent || '')
-        .split(/\n+/).map(s => s.trim()).filter(s => s.length > 0);
 
     document.querySelectorAll(allSel).forEach(el => {
-        // 표 번호는 '데이터' 시트와 똑같이 셈 (행이 있는 표만)
+        seq++;
         if (el.tagName === 'TABLE') {
-            if (el.rows.length > 0) { flush(); tableIdx++; }
+            if (el.rows.length === 0) return;
+            if (el.parentElement && el.parentElement.closest('table')) return;  // 표 안의 표는 바깥 표에 포함됨
+            tables.push({ el: el, anc: ancestorsOf(el), seq: seq, section: section, heading: heading,
+                          memoLines: [], units: [] });
             return;
         }
         if (isExcluded(el)) return;
 
         if (/^H[1-6]$/.test(el.tagName)) {
-            flush();
+            section++;
             heading = textLines(el).join(' ');
             return;
         }
+        if (el.querySelector('table')) return;  // 표를 감싸는 상자는 메모가 아님
 
         let lines = textLines(el);
         if (lines.length === 0) return;
         taken.add(el);
         if (el.tagName === 'LI') lines[0] = '• ' + lines[0];
-        buf.push(...lines);
+        memos.push({ el: el, anc: ancestorsOf(el), seq: seq, section: section, lines: lines });
     });
-    flush();
-    return memos;
+    return { tables: tables, memos: memos };
+}
+
+// 메모 하나가 어느 표에 속하는지 결정
+// 1) 화면 구조상 가장 가까운 표 (표와 메모를 함께 감싸는 컨테이너가 가장 안쪽인 표)
+//    → 좌우 배치(columns)나 탭 안에서도 같은 블록의 표를 찾음
+// 2) 후보가 여럿이면: 같은 제목 구간에서 바로 앞의 표 → 같은 구간에서 바로 뒤의 표 → 바로 앞의 표 → 바로 뒤의 표
+function matchTable(memo, tables) {
+    let best = -1;
+    let cands = [];
+    tables.forEach((t, i) => {
+        const d = sharedDepth(memo.anc, t.anc);
+        if (d > best) { best = d; cands = [i]; }
+        else if (d === best) cands.push(i);
+    });
+    if (cands.length === 1) return cands[0];
+
+    const before = cands.filter(i => tables[i].seq < memo.seq);
+    const after = cands.filter(i => tables[i].seq > memo.seq);
+    const prev = before.length ? before[before.length - 1] : -1;
+    const next = after.length ? after[0] : -1;
+    if (prev >= 0 && tables[prev].section === memo.section) return prev;
+    if (next >= 0 && tables[next].section === memo.section) return next;
+    return prev >= 0 ? prev : next;
 }
 
 function executeExcelDownload() {
-    let tables = Array.from(document.querySelectorAll('table'));
+    const page = collectPage();
+    const tables = page.tables;
     if (tables.length === 0) { alert("현재 페이지에 다운로드할 표가 없습니다."); return; }
-    
-    let wb = XLSX.utils.book_new();
-    let ws_data = []; 
-    let tableCount = 0;
-    
-    tables.forEach((table) => {
-        if (table.rows.length === 0) return;
-        tableCount++;
-        
-        // 표 구분을 위한 빈 줄과 제목 추가
-        if (tableCount > 1) {
-            ws_data.push([]);
-            ws_data.push([]);
-        }
-        ws_data.push([`=== 표 ${tableCount} ===`]);
-        
-        Array.from(table.rows).forEach(row => {
-            let rowData = Array.from(row.cells).map(cell => {
-                let clone = cell.cloneNode(true);
-                let brs = clone.querySelectorAll('br');
-                for(let i=0; i<brs.length; i++) { brs[i].replaceWith(' '); }
-                return clone.textContent.trim();
-            });
-            ws_data.push(rowData);
-        });
-    });
-    
-    if(tableCount === 0) { alert("다운로드할 데이터가 없습니다."); return; }
-    
-    let ws = XLSX.utils.aoa_to_sheet(ws_data);
-    XLSX.utils.book_append_sheet(wb, ws, "데이터");
 
-    // ── 메모 시트 ──
-    let memos = collectMemos();
-    let memo_data = [];
-    if (memos.length === 0) {
-        memo_data.push(["현재 페이지에서 찾은 메모가 없습니다."]);
-    }
-    memos.forEach((m, i) => {
-        if (i > 0) {
-            memo_data.push([]);
-            memo_data.push([]);
-        }
-        let pos = m.afterTable > 0 ? `표 ${m.afterTable} 다음` : `표 1 이전`;
-        let title = m.heading ? ` · ${m.heading}` : '';
-        memo_data.push([`=== 메모 ${i + 1} (${pos}${title}) ===`]);
-        m.lines.forEach(line => memo_data.push([line]));
+    tables.forEach(t => Object.assign(t, tableToGrid(t.el)));
+
+    // 메모를 표에 매칭 (화면 순서 유지)
+    page.memos.forEach(m => {
+        const t = tables[matchTable(m, tables)];
+        m.lines.forEach(line => (UNIT_RE.test(line) ? t.units : t.memoLines).push(line));
     });
-    let ws_memo = XLSX.utils.aoa_to_sheet(memo_data);
-    ws_memo['!cols'] = [{ wch: 120 }];
-    XLSX.utils.book_append_sheet(wb, ws_memo, "메모");
+
+    // 메모 열 위치 = 이 페이지에서 가로가 가장 긴 표의 마지막 열 + 빈 열
+    const maxWidth = Math.max(...tables.map(t => t.width));
+    const memoCol = maxWidth + MEMO_GAP_COLS;
+
+    let ws_data = [];
+    let merges = [];
+    tables.forEach((t, i) => {
+        // 표 구분을 위한 빈 줄과 제목 추가
+        if (i > 0) {
+            ws_data.push([]);
+            ws_data.push([]);
+        }
+        let title = `=== 표 ${i + 1}`;
+        if (t.heading) title += ` · ${t.heading}`;
+        if (t.units.length) title += ` ${t.units.join(' ')}`;
+        title += ' ===';
+        const titleRow = [title];
+        if (t.memoLines.length) titleRow[memoCol] = '메모';
+        ws_data.push(titleRow);
+
+        // 표 행과 메모 줄을 같은 행에 나란히 (메모가 더 길면 표 아래로 행을 늘림)
+        const top = ws_data.length;
+        const height = Math.max(t.grid.length, t.memoLines.length);
+        for (let r = 0; r < height; r++) {
+            const row = r < t.grid.length ? t.grid[r].slice() : [];
+            if (r < t.memoLines.length) row[memoCol] = t.memoLines[r];
+            ws_data.push(row);
+        }
+        t.merges.forEach(m => merges.push({
+            s: { r: m.s.r + top, c: m.s.c },
+            e: { r: m.e.r + top, c: m.e.c }
+        }));
+    });
+
+    // 열 너비: 표 열은 내용에 맞춤, 메모 열은 넓게
+    const cols = [];
+    for (let c = 0; c < maxWidth; c++) {
+        let w = 6;
+        tables.forEach(t => { if (t.colW[c]) w = Math.max(w, t.colW[c] + 2); });
+        cols.push({ wch: Math.min(w, 40) });
+    }
+    for (let c = maxWidth; c < memoCol; c++) cols.push({ wch: 3 });
+    cols.push({ wch: MEMO_COL_WIDTH });
+
+    let wb = XLSX.utils.book_new();
+    let ws = XLSX.utils.aoa_to_sheet(ws_data);
+    if (merges.length) ws['!merges'] = merges;
+    ws['!cols'] = cols;
+    XLSX.utils.book_append_sheet(wb, ws, "데이터");
 
     let pageName = "다운로드";
     if (window.location.hash) {
@@ -512,7 +602,7 @@ function executeExcelDownload() {
         pageName = pageName.replace(/[^a-zA-Z0-9가-힣_\-\. ]/g, '').trim();
     }
     if (!pageName) pageName = document.title || "선재경영실적";
-    
+
     let now = new Date();
     let yyyy = now.getFullYear();
     let MM = String(now.getMonth() + 1).padStart(2, '0');
@@ -521,10 +611,10 @@ function executeExcelDownload() {
     let mm = String(now.getMinutes()).padStart(2, '0');
     let ss = String(now.getSeconds()).padStart(2, '0');
     let timeStr = `${yyyy}${MM}${dd}_${hh}${mm}${ss}`;
-    
+
     let searchPeriod = "__SEARCH_PERIOD__";
     let fileName = `${pageName}_${searchPeriod}_${timeStr}.xlsx`;
-    
+
     XLSX.writeFile(wb, fileName);
 }
 </script>""".replace("__SEARCH_PERIOD__", current_search_period)
